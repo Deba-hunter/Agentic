@@ -1,0 +1,8 @@
+flask
+langchain
+langchain-groq
+langchain-core
+scikit-learn
+pypdf
+gTTS
+gunicorn
