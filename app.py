@@ -30,7 +30,7 @@ TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN", "")
 TWILIO_PHONE_NUMBER = os.environ.get("TWILIO_PHONE_NUMBER", "")
 
 llm = ChatGroq(
-    model="llama-3.3-70b-versatile",
+    model="llama-3.1-8b-instant",
     temperature=0.7,
     groq_api_key=GROQ_API_KEY
 )
@@ -206,6 +206,165 @@ HTML_PAGE = """
     #controls { padding: 10px 12px; background: #1e293b; border-top: 1px solid #334155; display: flex; gap: 8px; align-items: center; flex-wrap: nowrap; }
     select, input, button { border-radius: 10px; border: 1px solid #334155; outline: none; font-size: 14px; }
     select { background: #0f172a; color: #f8fafc; padding: 10px 6px; }
+    input[type="text"] { flex: 1; min-width: 0; background: #0f172a; color: #f8fafc; padding: 10px 12px; }
+    button { background: #38bdf8; color: #0f172a; font-weight: 600; padding: 10px 14px; cursor: pointer; border: none; }
+    button.pdf-btn { background: #475569; color: #fff; padding: 10px 10px; }
+    button:disabled { opacity: 0.5; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>🤖 Agentic AI (RAG + ML + Voice + Call)</h1>
+    <span>Odia • Hindi • English</span>
+  </header>
+
+  <div id="chat">
+    <div class="msg bot">Namaskar! Main aapka Agentic AI hoon. 📄 PDF upload karein, Odia (ଓଡ଼ିଆ), Hindi/Hinglish, ya English mein baat karein, shayari sunein, ya kisi number par call lagwayein!</div>
+  </div>
+
+  <div id="controls">
+    <input type="file" id="pdfInput" accept=".pdf" style="display:none" onchange="uploadPDF()" />
+    <button type="button" class="pdf-btn" onclick="document.getElementById('pdfInput').click()" title="Upload PDF">📄</button>
+    <select id="lang" title="Language">
+      <option value="Auto">Auto</option>
+      <option value="Odia">Odia</option>
+      <option value="Hindi">Hindi</option>
+      <option value="English">English</option>
+    </select>
+    <input id="input" type="text" placeholder="Type message or call command..." />
+    <button id="sendBtn" onclick="sendMsg()">Send</button>
+  </div>
+
+  <script>
+    const chat = document.getElementById("chat");
+    const input = document.getElementById("input");
+    const langSel = document.getElementById("lang");
+    const sendBtn = document.getElementById("sendBtn");
+
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") sendMsg();
+    });
+
+    function addMessage(text, who, audioUrl = null) {
+      const div = document.createElement("div");
+      div.className = "msg " + who;
+      div.textContent = text;
+      if (audioUrl) {
+        const audio = document.createElement("audio");
+        audio.controls = true;
+        audio.autoplay = true;
+        audio.src = audioUrl + "?t=" + Date.now();
+        div.appendChild(audio);
+      }
+      chat.appendChild(div);
+      chat.scrollTop = chat.scrollHeight;
+    }
+
+    async function uploadPDF() {
+      const fileInput = document.getElementById("pdfInput");
+      const file = fileInput.files[0];
+      if (!file) return;
+
+      addMessage(`📄 Uploading PDF: ${file.name}...`, "user");
+      const formData = new FormData();
+      formData.append("file", file);
+
+      try {
+        const res = await fetch("/upload", { method: "POST", body: formData });
+        const data = await res.json();
+        addMessage(data.message, "bot");
+      } catch (err) {
+        addMessage("Upload error: " + err, "bot");
+      } finally {
+        fileInput.value = "";
+      }
+    }
+
+    async function sendMsg() {
+      const text = input.value.trim();
+      if (!text) return;
+      const lang = langSel.value;
+      const fullPrompt = lang === "Auto" ? text : `[Reply in ${lang}] ${text}`;
+
+      addMessage(text, "user");
+      input.value = "";
+      sendBtn.disabled = true;
+
+      try {
+        const res = await fetch("/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: fullPrompt })
+        });
+        const data = await res.json();
+        addMessage(data.reply, "bot", data.audio_url);
+      } catch (err) {
+        addMessage("Connection error: " + err, "bot");
+      } finally {
+        sendBtn.disabled = false;
+      }
+    }
+  </script>
+</body>
+</html>
+"""
+
+# ==========================================
+# 6. ROUTES
+# ==========================================
+@app.route("/")
+def home():
+    return render_template_string(HTML_PAGE)
+
+@app.route("/static/audio/<path:filename>")
+def serve_audio(filename):
+    return send_from_directory(AUDIO_DIR, filename)
+
+@app.route("/upload", methods=["POST"])
+def upload_pdf():
+    if "file" not in request.files:
+        return jsonify({"ok": False, "message": "Koi file select nahi ki gayi."})
+    file = request.files["file"]
+    if not file.filename.lower().endswith(".pdf"):
+        return jsonify({"ok": False, "message": "Sirf .pdf file upload karein."})
+
+    save_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4().hex[:8]}_{file.filename}")
+    file.save(save_path)
+    ok, msg = rebuild_rag_index(save_path)
+    return jsonify({"ok": ok, "message": msg})
+
+@app.route("/chat", methods=["POST"])
+def chat():
+    data = request.get_json() or {}
+    user_msg = data.get("message", "").strip()
+    if not user_msg:
+        return jsonify({"reply": "Kuch message likhein.", "audio_url": None})
+
+    latest_audio_file["url"] = None
+
+    try:
+        result = agent_executor.invoke({
+            "input": user_msg,
+            "chat_history": chat_history
+        })
+        reply = result["output"]
+
+        chat_history.append(("human", user_msg))
+        chat_history.append(("ai", reply))
+        if len(chat_history) > 6:
+            del chat_history[:-6]
+
+        return jsonify({
+            "reply": reply,
+            "audio_url": latest_audio_file["url"]
+        })
+    except Exception as e:
+        return jsonify({"reply": f"Error: {str(e)}", "audio_url": None})
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port)
+            olor: #f8fafc; padding: 10px 6px; }
     input[type="text"] { flex: 1; min-width: 0; background: #0f172a; color: #f8fafc; padding: 10px 12px; }
     button { background: #38bdf8; color: #0f172a; font-weight: 600; padding: 10px 14px; cursor: pointer; border: none; }
     button.pdf-btn { background: #475569; color: #fff; padding: 10px 10px; }
