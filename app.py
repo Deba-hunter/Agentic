@@ -4,6 +4,7 @@ import datetime
 from flask import Flask, request, jsonify, render_template_string, send_from_directory
 from pypdf import PdfReader
 from gtts import gTTS
+from twilio.rest import Client
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
@@ -21,9 +22,12 @@ os.makedirs(AUDIO_DIR, exist_ok=True)
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 # ==========================================
-# 1. GROQ API SETUP (Render Env Variable se)
+# 1. API KEYS (Render Environment Variables se)
 # ==========================================
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+TWILIO_ACCOUNT_SID = os.environ.get("TWILIO_ACCOUNT_SID", "")
+TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN", "")
+TWILIO_PHONE_NUMBER = os.environ.get("TWILIO_PHONE_NUMBER", "")
 
 llm = ChatGroq(
     model="llama-3.3-70b-versatile",
@@ -84,7 +88,7 @@ latest_audio_file = {"url": None}
 chat_history = []
 
 # ==========================================
-# 3. AGENT KE TOOLS (Haath-Pair)
+# 3. AGENT KE TOOLS (RAG + Voice + Save + Calling)
 # ==========================================
 @tool
 def search_rag_knowledge(query: str) -> str:
@@ -132,10 +136,31 @@ def save_note_to_file(content: str) -> str:
     except Exception as e:
         return f"File save karne mein error: {e}"
 
-tools = [search_rag_knowledge, speak_text, save_note_to_file]
+@tool
+def make_phone_call(to_number: str, message: str) -> str:
+    """Jab user kisi phone number par call karke koi message bolne ko kahe, tab Twilio ke zariye real phone call lagata hai. to_number country code ke saath hona chahiye (e.g. +919876543210)."""
+    if not (TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_PHONE_NUMBER):
+        return (
+            "Twilio credentials set nahi hain. Call lagane ke liye Render Environment Variables mein "
+            "TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, aur TWILIO_PHONE_NUMBER add karein."
+        )
+    try:
+        client = Client(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
+        safe_msg = message.replace("&", "and").replace("<", "").replace(">", "")
+        twiml = f"<Response><Say language='hi-IN'>{safe_msg}</Say></Response>"
+        call = client.calls.create(
+            twiml=twiml,
+            to=to_number.strip(),
+            from_=TWILIO_PHONE_NUMBER.strip()
+        )
+        return f"Call successfully laga di gayi hai {to_number} par! (Call SID: {call.sid})"
+    except Exception as e:
+        return f"Call lagane mein error aaya: {e}"
+
+tools = [search_rag_knowledge, speak_text, save_note_to_file, make_phone_call]
 
 # ==========================================
-# 4. AGENT BRAIN (Multilingual: Odia/Hindi/English)
+# 4. AGENT BRAIN (Multilingual: Odia/Hindi/English + Calling)
 # ==========================================
 prompt = ChatPromptTemplate.from_messages([
     (
@@ -146,6 +171,7 @@ prompt = ChatPromptTemplate.from_messages([
         "2. Agar user personal notes, projects, ya uploaded PDF ke baare mein pooche, to pehle 'search_rag_knowledge' tool chalao.\n"
         "3. Agar user shayari likhne aur sunane ko kahe, ya bolkar jawab sunna chahe, to pehle content likho aur phir 'speak_text' tool chalao sahi language code ke saath ('or' Odia, 'hi' Hindi/Hinglish, 'en' English).\n"
         "4. Agar user koi text save karne ko kahe, to 'save_note_to_file' chalao.\n"
+        "5. Agar user kisi number par phone call karne ko kahe, to 'make_phone_call' tool chalao (country code +91 ke saath).\n"
         "Jawab hamesha warm, clear aur natural rakho."
     ),
     ("placeholder", "{chat_history}"),
@@ -165,7 +191,7 @@ HTML_PAGE = """
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>Agentic AI (Odia • Hindi • English)</title>
+  <title>Agentic AI (Odia • Hindi • English • Calling)</title>
   <style>
     * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
     body { margin: 0; background: #0f172a; color: #f8fafc; display: flex; flex-direction: column; height: 100vh; }
@@ -188,12 +214,12 @@ HTML_PAGE = """
 </head>
 <body>
   <header>
-    <h1>🤖 Agentic AI (RAG + ML + Voice)</h1>
+    <h1>🤖 Agentic AI (RAG + ML + Voice + Call)</h1>
     <span>Odia • Hindi • English</span>
   </header>
 
   <div id="chat">
-    <div class="msg bot">Namaskar! Main aapka Agentic AI hoon. 📄 PDF upload karein, ya Odia (ଓଡ଼ିଆ), Hindi/Hinglish, ya English mein baat karein aur shayari likhwa kar sunein!</div>
+    <div class="msg bot">Namaskar! Main aapka Agentic AI hoon. 📄 PDF upload karein, Odia (ଓଡ଼ିଆ), Hindi/Hinglish, ya English mein baat karein, shayari sunein, ya kisi number par call lagwayein!</div>
   </div>
 
   <div id="controls">
@@ -205,7 +231,7 @@ HTML_PAGE = """
       <option value="Hindi">Hindi</option>
       <option value="English">English</option>
     </select>
-    <input id="input" type="text" placeholder="Type message..." />
+    <input id="input" type="text" placeholder="Type message or call command..." />
     <button id="sendBtn" onclick="sendMsg()">Send</button>
   </div>
 
